@@ -51,7 +51,7 @@ jobs:
           git config --global user.email "${{ vars.AUR_GIT_EMAIL }}"
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Hand the checkout to the build user
         run: chown -R builder:builder .
@@ -108,11 +108,13 @@ jobs:
           AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          install -dm700 ~/.ssh
-          printf '%s\n' "$AUR_KEY" > ~/.ssh/aur
-          chmod 600 ~/.ssh/aur
-          echo "$AUR_HOST_KEY" > ~/.ssh/known_hosts
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          # Explicit paths: in container jobs ssh reads /root/.ssh, not $HOME/.ssh.
+          ssh_dir="$RUNNER_TEMP/aur-ssh"
+          install -dm700 "$ssh_dir"
+          printf '%s\n' "$AUR_KEY" > "$ssh_dir/key"
+          chmod 600 "$ssh_dir/key"
+          echo "$AUR_HOST_KEY" > "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts"
 
           git clone -q "ssh://aur@aur.archlinux.org/${PKGNAME}.git" "$RUNNER_TEMP/aur"
           git -C "$RUNNER_TEMP/aur" checkout -q -B master
@@ -131,4 +133,4 @@ jobs:
 
       - name: Clean up key
         if: always()
-        run: rm -f ~/.ssh/aur
+        run: rm -rf "$RUNNER_TEMP/aur-ssh"
