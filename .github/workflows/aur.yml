@@ -1,0 +1,134 @@
+# Build kite-desktop-bin and publish it to the AUR.
+#
+# - push to main: build and test the PKGBUILD as committed, then publish it.
+# - schedule / manual run: first bump to upstream's latest release when there
+#   is a newer one, and commit the bump to main. (Pushes made with
+#   GITHUB_TOKEN do not trigger workflows, so this run publishes the bump.)
+#
+# Secret:    AUR_SSH_PRIVATE_KEY           SSH key registered on the AUR account
+# Variables: AUR_GIT_NAME, AUR_GIT_EMAIL   identity of the commits made by CI
+#
+# A failed scheduled run is reported by GitHub's own Actions notifications.
+name: aur
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aur
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PKGNAME: kite-desktop-bin
+  # Pinned; matches the fingerprint published on https://aur.archlinux.org
+  # (SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4).
+  AUR_HOST_KEY: "aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN"
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Prepare container
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed base-devel git openssh namcap jq python >/dev/null
+          useradd -m builder
+          git config --global --add safe.directory '*'
+          git config --global user.name  "${{ vars.AUR_GIT_NAME }}"
+          git config --global user.email "${{ vars.AUR_GIT_EMAIL }}"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Hand the checkout to the build user
+        run: chown -R builder:builder .
+
+      - name: Bump to upstream
+        id: bump
+        if: github.event_name != 'push'
+        env:
+          GH_API_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          new=$(su builder -c ./ci/update.sh)
+          echo "version=$new" >> "$GITHUB_OUTPUT"
+
+      - name: Check .SRCINFO
+        run: |
+          set -euo pipefail
+          su builder -c 'makepkg --printsrcinfo' > /tmp/srcinfo
+          if ! diff -u .SRCINFO /tmp/srcinfo; then
+            echo "::error::.SRCINFO is out of date; run 'makepkg --printsrcinfo > .SRCINFO'"
+            exit 1
+          fi
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          deps=$(sed -n 's/^\t\(make\)\?depends = //p' .SRCINFO)
+          [[ -n $deps ]] && pacman -S --noconfirm --needed $deps >/dev/null
+          su builder -c 'makepkg -f --noconfirm'
+
+      - name: Lint and install test
+        run: |
+          set -euo pipefail
+          namcap PKGBUILD || true
+          namcap ./"$PKGNAME"-*.pkg.tar.zst || true
+          pacman -U --noconfirm ./"$PKGNAME"-*.pkg.tar.zst >/dev/null
+          test -x "$(readlink -f /usr/bin/kite)"
+          test -f /usr/share/applications/kite.desktop
+          # The app loads GTK/WebKit with dlopen, so check those are present.
+          for lib in libgtk-3.so.0 libwebkit2gtk-4.1.so.0 libayatana-appindicator3.so.1; do
+            [[ -e /usr/lib/$lib ]] || { echo "::error::$lib not found"; exit 1; }
+          done
+
+      - name: Commit bump
+        if: steps.bump.outputs.version != ''
+        run: |
+          set -euo pipefail
+          git add PKGBUILD .SRCINFO
+          git commit -q -m "Update to ${{ steps.bump.outputs.version }}"
+          git push -q origin HEAD:main
+
+      - name: Publish to AUR
+        env:
+          AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          install -dm700 ~/.ssh
+          printf '%s\n' "$AUR_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          echo "$AUR_HOST_KEY" > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          git clone -q "ssh://aur@aur.archlinux.org/${PKGNAME}.git" "$RUNNER_TEMP/aur"
+          git -C "$RUNNER_TEMP/aur" checkout -q -B master
+          cp PKGBUILD .SRCINFO LICENSE "$RUNNER_TEMP/aur/"
+          msg=$(git log -1 --format=%s)
+          cd "$RUNNER_TEMP/aur"
+          git add PKGBUILD .SRCINFO LICENSE
+          if git diff --cached --quiet; then
+            echo "AUR already up to date"
+            exit 0
+          fi
+          ver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)-$(sed -n 's/^\tpkgrel = //p' .SRCINFO)
+          git commit -q -m "${ver}: ${msg}"
+          git push -q origin master
+          echo "published ${ver}"
+
+      - name: Clean up key
+        if: always()
+        run: rm -f ~/.ssh/aur
